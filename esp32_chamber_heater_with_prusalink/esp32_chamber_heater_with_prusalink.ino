@@ -3,15 +3,19 @@
 #include <WebServer.h>
 #include <HTTPClient.h>
 #include <ArduinoJson.h>
+#include <ESPmDNS.h>
 
 // Setup wifi and server
-const char* hostname = "core-one-chamber-heater";
+// The hostname allows you to view the status simply as by hitting 'http://core-one-jetpack.local/status', or in terminal with 'GET http://core-one-jetpack.local/status | jq'
+const char* hostname = "core-one-jetpack"; 
 const String ssid = "WIFI SSID HERE";
 const String password = "WIFI PASSWORD HERE";
 WebServer server(80);
 
-const String prusalinkURL = "http://PRINTER LOCAL IP HERE/api/printer";
-const String prusalinkKey = "PRUSALINK API KEY OF YOUR PRINTER HERE";
+// This should automatically discover your printer, assuming there is only one of them on the network. 
+// If you have multiple printers on the network, or mDNS does not work, then replace 'prusa-core-one.local' with the IP of your printer
+const String prusalinkURL = "http://prusa-core-one.local/api/printer"; 
+const String prusalinkKey = "PRUSALINK API KEY OF YOUR PRINTER HERE"; // This is always required
 
 
 // Define pinout
@@ -20,6 +24,7 @@ constexpr int thermopin0 = 5;
 constexpr int thermopin1 = 6;
 constexpr int thermopin2 = 7;
 
+constexpr int pinEdgeCaseFan = 11; // This needs not be connected, but it will drive the EdgeCase fans on pin 11 if attached
 constexpr int pinHeaterFan = 12;
 constexpr int pinHeaterPTC = 13;
 
@@ -33,9 +38,14 @@ String material = "";
 float Ttarget = 0;
 float Tcase = 0;
 float ToutputAir = 0;
-float Tchamber = 30;  //This will eventually be replaced by a sensor
+float Tchamber = 20;  //This will eventually be overwritten by a sensor
 int pwmDutyFan = 0;
 int pwmDutyPTC = 0;
+int pwmDutyEdgeCase = 0; // This doesn't matter unless you connect another mosfet to pinEdgeCaseFan
+
+//If the printer emits Tchamber on PrusaLink, then this will be used to syncronize the readings by offseting our measurement.
+float TchamberLink = -1;
+float TchamberOffset = 0.; 
 
 // Declare parameters
 int resolution = 8;  // 8-bit resolution (0–255)
@@ -53,11 +63,15 @@ const unsigned long serialPrintInterval = 1000;
 unsigned long controlLast = 0;
 const unsigned long controlInterval = 100;
 
+unsigned long timeLastPriting = 0;
+const unsigned long edgeCaseDurationSinceTimeLastPrinting = 15 * 60 * 1000;  // Default 15 minutes = 15 * 60 * 1000 milliseconds;
+
 // Safety parameters
 float TtargetMax = 60.;
 float TcaseSoftCap = 69.;
 float TcaseHardCap = 72.;
 float DeltaToutputAir = 15.;
+float TchamberOffsetMax = 10.; // A large offset indicates a sensor error
 
 //////////// Setup ////////////
 void setup() {
@@ -76,6 +90,7 @@ void setup() {
   // Initalize output pins
   ledcAttach(pinHeaterFan, freqFan, resolution);
   ledcAttach(pinHeaterPTC, freqPTC, resolution);
+  ledcAttach(pinEdgeCaseFan, freqFan, resolution);
 }
 
 unsigned long last = millis();
@@ -103,12 +118,14 @@ void loop() {
     // Update sensor readings // This is the slowest part of the algorithm ~ 10 ms
     Tcase = getT(thermopin1);
     ToutputAir = getT(thermopin0);
-    Tchamber = getT(thermopin2);
+    Tchamber = getT(thermopin2) + TchamberOffset; //If PrusaLink emits the chamber temp, then we offset our reading to syncronize the two
+    safetyChecks(); // Do another safety check before running the PID loop
 
     // Run the PI control algorithm
     if (isPrinting && !isAborted) {
 
       // Only update PI algorithm if actually heating
+      timeLastPriting = now;
       PIDControl();
     } else {
 
@@ -127,6 +144,7 @@ void loop() {
     // Execute PWM control
     ledcWrite(pinHeaterFan, pwmDutyFan);
     ledcWrite(pinHeaterPTC, pwmDutyPTC);
+    ledcWrite(pinEdgeCaseFan, pwmDutyEdgeCase);
 
     // Time the speed
     controlTime = millis() - tstart;
@@ -146,6 +164,13 @@ void loop() {
     tstart = millis();
     getPrinterStatus();
     checkTime = millis() - tstart;
+  }
+
+  //// Drive Edgecase ////
+  if ( (timeLastPriting != 0) && (now - timeLastPriting <= edgeCaseDurationSinceTimeLastPrinting) ) {
+    pwmDutyEdgeCase = 255;
+  } else {
+    pwmDutyEdgeCase = 0;
   }
 
   //// Handle clients as soon as possible ////
@@ -255,6 +280,7 @@ void safetyChecks() {
     && (pwmDutyPTC > 0)  //Only worry if the heater is active. Cooldown is safe.
   ) {
     isAborted = true;
+    Serial.println("Warning: Fan failure suspected");
   }
 
   // Disable the PTC entirely if the case exceeds the hard cap
@@ -273,12 +299,44 @@ void safetyChecks() {
   if (now - PIDControlLastActive >= 2 * getPrinterStatusInterval + 1000) {
     integral = 0;
   }
+
+  // If TchamberLink is being updated via PrusaLink, the we can limit the offset between the uncorrected sensor reading the TchamberLink emited over Link;
+  if (TchamberLink > 0) { //TchamberLink will be -1 if never sent over PrusaLink, so this will only run if the value as been updated.
+    if (abs( (Tchamber - TchamberOffset) - TchamberLink ) > TchamberOffsetMax ) {
+      isAborted = true;
+      Serial.println("Warning: Chamber temperature sensor disagrees too much with PrusaLink");
+    }
+  }
+
+  // Sanity check on temperture readings
+  if  ( 
+        !isfinite(Tchamber)
+        || !isfinite(ToutputAir)
+        || !isfinite(Tcase)
+        || (Tchamber < -5.)
+        || (70. < Tchamber )
+        || (ToutputAir < -5.)
+        || (100. < ToutputAir)
+        || (Tcase < -5)
+        || (100. < Tcase)
+      )  {
+         isAborted = true;
+         Serial.println("Warning: Temperature measurement out of range");
+        }
+
+  // If aborted, then immediately set PWM duty to emergency mode
+  if (isAborted) {
+    pwmDutyPTC = 0;
+    pwmDutyFan = 255;
+  }
 }
 
 void wifiAndServerConfig() {
+
   // Setup wifi
   WiFi.setHostname(hostname);
   WiFi.mode(WIFI_STA);
+  WiFi.setSleep(false);  
   WiFi.begin(ssid, password);
   Serial.print("Connecting");
   while (WiFi.status() != WL_CONNECTED) {
@@ -298,6 +356,11 @@ void wifiAndServerConfig() {
   server.on("/modeAuto", HTTP_GET, handleModeAuto);
   server.on("/modeManual", HTTP_GET, handleModeManual);
   server.begin();
+
+  // Setup mDNS so that ESP32 can be easily discovered
+  MDNS.begin(hostname);
+  MDNS.addService("http", "tcp", 80);
+
 }
 
 void handleStatus() {
@@ -318,6 +381,10 @@ void handleStatus() {
   doc["variables"]["isAborted"] = isAborted;
   doc["variables"]["isPrinting"] = isPrinting;
   doc["variables"]["manualMode"] = manualMode;
+
+  doc["PrusaLink"]["emitsChamberTemp"] = (TchamberLink != -1. ); // Is TchamberLink != -1. proves that it has been updated by the PrusaLink readout
+  doc["PrusaLink"]["TchamberLink"] = TchamberLink;
+  doc["PrusaLink"]["TchamberOffset"] = TchamberOffset; 
 
   String output;
   serializeJson(doc, output);
@@ -372,7 +439,7 @@ void handleSetTtarget() {
     server.send(400, "text/plain", "Missing value\n");
   }
 }
-
+ 
 // This currently serves no purpose
 void handleSetDutyFan() {
   if (server.hasArg("value")) {
@@ -426,6 +493,14 @@ void handleModeAuto() {
 }
 
 bool getPrinterStatus() {
+
+  if (manualMode) 
+  {
+    isPrinting = true;
+    material = "not read";
+    TchamberLink = -1.;
+  } else {
+
   HTTPClient http;
 
   http.begin(prusalinkURL);
@@ -434,7 +509,7 @@ bool getPrinterStatus() {
   http.setTimeout(2000);
   int httpCode = http.GET();
 
-
+  
   if (httpCode == HTTP_CODE_OK) {
 
     // Get payload string
@@ -447,18 +522,34 @@ bool getPrinterStatus() {
       Serial.println("Parsing failed");
     }
 
-    if (manualMode) {
-
-      isPrinting = true;
-      material = "ignored";
-
-    } else {
+     {
 
       // Extract the printing bool
       isPrinting = doc["state"]["flags"]["printing"].as<bool>();
       material = doc["telemetry"]["material"].as<String>();
 
-      // Set target temperature by material
+
+      // If the printer firmware has been modified to emit chamber temp in the status, then we use that here. Otherwise, we infer the target from the material type.
+      // Gate by the existence of the temperature.chamber field:
+      if (doc["temperature"]["chamber"].is<JsonObject>()) {
+
+        // The printer is running stock firmware, so Ttarget is on PrusaLink
+        Ttarget = doc["temperature"]["chamber"]["target"].as<float>();
+        TchamberLink = doc["temperature"]["chamber"]["actual"].as<float>();
+
+        // Reject any Ttarget less the 40C
+        if (Ttarget < 40.) {
+          Ttarget = 0.;
+        }
+
+        // Tune the offset by adding 5% of the difference to TchamberOffset
+        TchamberOffset = TchamberOffset + 0.05 * ( TchamberLink - Tchamber ); 
+        // Note that the safetyChecks() includes an upper limit on TchamberOffset, which could reveal
+
+      } else {
+
+        // The printer is running stock firmware, so Ttarget is not on PrusaLink
+        // Set target temperature by material
       if (material == "ABS") {
         Ttarget = 60;
       } else if (material == "ASA") {
@@ -466,9 +557,10 @@ bool getPrinterStatus() {
       } else if (material == "PC") {
         Ttarget = 60;
       } else if (material == "PA") {
-        Ttarget = 0;
+        Ttarget = 60;
       } else {
         Ttarget = 0;
+      }
       }
     }
 
@@ -482,6 +574,8 @@ bool getPrinterStatus() {
   }
 
   http.end();
+  }  
+
   return isPrinting;
 }
 
