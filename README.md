@@ -58,7 +58,7 @@ If you also have installed my other mod, the EdgeCase recirculating filter, then
 This is the mod I'm talking about:
 https://www.printables.com/model/1674847-edgecase-the-non-invasive-recirculating-internal-h
 
-# Using the Jetpack custom printer firmware
+# Using the Jetpack with custom printer firmware
 The chamber heater works with the printer running the original and unmodified firmware. However, this has the limitation that PrusaLink does not at this time include chamber temperature and target. Therefore, the chamber heater will infer the target temperature from the material type, which currently means 60C for ABS, ASA, PC and PA. If you need more filament types, then add them in the firmware.
 However, if you are running custom firmware that extends the PrusaLink /api/printer request with the `temperature.chamber.actual` and the `temperature.chamber.target` fields, then the firmware will now use that to follow the currently target chamber temp exactly (assuming you have a target of >40C).
 
