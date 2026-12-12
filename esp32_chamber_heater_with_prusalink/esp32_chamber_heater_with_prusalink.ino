@@ -5,6 +5,7 @@
 #include <ArduinoJson.h>
 
 // Setup wifi and server
+const char* hostname = "core-one-chamber-heater";
 const String ssid = "WIFI SSID HERE";
 const String password = "WIFI PASSWORD HERE";
 WebServer server(80);
@@ -276,6 +277,8 @@ void safetyChecks() {
 
 void wifiAndServerConfig() {
   // Setup wifi
+  WiFi.setHostname(hostname);
+  WiFi.mode(WIFI_STA);
   WiFi.begin(ssid, password);
   Serial.print("Connecting");
   while (WiFi.status() != WL_CONNECTED) {
